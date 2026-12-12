@@ -5,18 +5,17 @@ from unittest.mock import MagicMock
 
 import pytest
 from city_scrapers_core.constants import BOARD, CANCELLED, COMMITTEE, PASSED, TENTATIVE
+from city_scrapers_core.utils import file_response
 from freezegun import freeze_time
-from scrapy import Request, signals
+from scrapy import signals
 from scrapy.http import HtmlResponse
-from scrapy_playwright.page import PageMethod
+from scrapy.spidermiddlewares.httperror import HttpError
 from twisted.python.failure import Failure
 
 from city_scrapers.spiders.colum_boe import ColumBoeSourceError, ColumBoeSpider
 
 MEETING_URL = "https://go.boarddocs.com/oh/columbus/Board.nsf/goto?open&id={}"
 DETAIL_URL = "https://go.boarddocs.com/oh/columbus/Board.nsf/BD-GetMeeting?open&0.123456789012345"  # noqa
-AGENDA_URL = "https://go.boarddocs.com/oh/columbus/Board.nsf/BD-GetAgenda?open&0.123456789012345"  # noqa
-LIST_URL = "https://go.boarddocs.com/oh/columbus/Board.nsf/BD-GetMeetingsList?open&0.123456789012345"  # noqa
 
 # Same markup as the BD-GetMeeting page (tests/files/colum_boe.html), with
 # description text copied from the live meetings named in each test
@@ -185,50 +184,30 @@ def spider():
     return ColumBoeSpider()
 
 
-def read_file(name):
-    with open(join(dirname(__file__), "files", name), encoding="utf-8") as f:
-        return f.read()
-
-
-def fetched(text, url=DETAIL_URL, status=200):
-    """One call's result as fetch_all_js returns it."""
-    return {"url": url, "status": status, "text": text}
-
-
-def results_response(results):
-    """The public page's response, carrying fetch_all_js's results the way
-    scrapy-playwright stores a PageMethod's return value."""
-    page_method = PageMethod("evaluate", "() => {}")
-    page_method.result = results
-    request = Request(
-        ColumBoeSpider.source_url,
-        meta={"playwright_page_methods": {"fetch_all": page_method}},
+@pytest.fixture(scope="module")
+def list_requests(spider):
+    response = file_response(
+        join(dirname(__file__), "files", "colum_boe_meetings.json"),
+        url="https://go.boarddocs.com/oh/columbus/Board.nsf/BD-GetMeetingsList?open&0.123456789012345",  # noqa
     )
-    return HtmlResponse(
-        url=ColumBoeSpider.source_url, body=b"", encoding="utf-8", request=request
-    )
-
-
-def run_results(spider, results, now="2026-02-24"):
-    with freeze_time(now):
-        return list(spider._parse_results(results_response(results)))
-
-
-LIST_RESULT = fetched(read_file("colum_boe_meetings.json"), url=LIST_URL)
-# BD-GetAgenda and BD-GetMeeting for DQ3VPX80F260, the first meeting kept
-DQ3_RESULT = {
-    "agenda": fetched(read_file("colum_boe_agenda.html"), url=AGENDA_URL),
-    "meeting": fetched(read_file("colum_boe.html")),
-}
+    with freeze_time("2026-02-24"):
+        return list(spider._parse_meetings_list(response))
 
 
 @pytest.fixture(scope="module")
-def item():
-    spider = ColumBoeSpider()
-    items = run_results(
-        spider, {"list": LIST_RESULT, "meetings": {"DQ3VPX80F260": DQ3_RESULT}}
+def detail_request(list_requests):
+    """The BD-GetMeeting request for DQ3VPX80F260, the first meeting in the
+    list."""
+    return list_requests[0]
+
+
+@pytest.fixture(scope="module")
+def item(spider, detail_request):
+    response = file_response(
+        join(dirname(__file__), "files", "colum_boe.html"), url=DETAIL_URL
     )
-    return items[0]
+    with freeze_time("2026-02-24"):
+        return next(spider.parse(response, **detail_request.cb_kwargs))
 
 
 @pytest.fixture(scope="module")
@@ -237,119 +216,44 @@ def variants(spider):
         return {key: next(spider.parse(detail_response(key))) for key in VARIANTS}
 
 
-def test_start_request_runs_fetch_all_in_public_page(spider):
-    with freeze_time("2026-02-24"):
-        requests = list(spider.start_requests())
+def test_start_requests_load_public_page_first(spider):
+    requests = list(spider.start_requests())
     assert len(requests) == 1
-    request = requests[0]
-    assert request.url == "https://go.boarddocs.com/oh/columbus/Board.nsf/Public"
-    assert request.callback == spider._parse_results
+    assert requests[0].url == "https://go.boarddocs.com/oh/columbus/Board.nsf/Public"
+    assert requests[0].callback == spider._request_meetings_list
+    assert requests[0].errback == spider._handle_public_page_error
+
+
+def test_meetings_list_request(spider):
+    request = next(spider._request_meetings_list(None))
+    assert request.method == "POST"
+    assert request.url.startswith(
+        "https://go.boarddocs.com/oh/columbus/Board.nsf/BD-GetMeetingsList?open&0."
+    )
+    assert request.body == b"current_committee_id=A9HCVU32F33A"
+    assert request.headers["X-Requested-With"] == b"XMLHttpRequest"
+    assert request.headers["Referer"] == spider.source_url.encode()
     assert request.errback == spider._handle_error
-    assert request.meta["playwright"] is True
-    page_method = request.meta["playwright_page_methods"]["fetch_all"]
-    assert page_method.method == "evaluate"
-    script, args = page_method.args
-    assert script == spider.fetch_all_js
-    # The frozen 2026-02-24 00:00 UTC is still Feb 23 in Columbus
-    assert args == {
-        "baseUrl": spider.base_url,
-        "committeeId": "A9HCVU32F33A",
-        "cutoff": "20230223",
-        "delayMs": 1000,
-        "timeoutMs": 30000,
-        "maxFailures": 5,
-    }
 
 
-def test_list_keeps_three_years(caplog):
-    """Every meeting since the cutoff (2023-02-23, whose NSDP meeting is kept)
-    is expected in the results; here none were read, so each is counted."""
-    spider = ColumBoeSpider()
-    with caplog.at_level(logging.WARNING):
-        assert run_results(spider, {"list": LIST_RESULT, "meetings": {}}) == []
-    assert spider._failed_requests == 185
-    assert "185 BoardDocs meetings were not read: DQ3VPX80F260, " in caplog.text
+def test_list_keeps_one_year(list_requests):
+    # The frozen 2026-02-24 00:00 UTC is still Feb 23 in Columbus, so the
+    # cutoff is 2025-02-23
+    assert len(list_requests) == 51
 
 
-def test_stopped_run_parses_what_was_read(caplog):
-    """After fetch_all_js stops, the meetings it read are still parsed and
-    the rest are counted as not read."""
-    spider = ColumBoeSpider()
-    results = {
-        "list": LIST_RESULT,
-        "meetings": {"DQ3VPX80F260": DQ3_RESULT},
-        "stopped": "5 failed calls in a row",
-    }
-    with caplog.at_level(logging.WARNING):
-        items = run_results(spider, results)
-    assert len(items) == 1
-    assert spider._failed_requests == 184
-    assert "Stopped reading BoardDocs after 5 failed calls in a row" in caplog.text
-    assert "184 BoardDocs meetings were not read" in caplog.text
+def test_list_requests_meetings(spider, list_requests):
+    request = list_requests[0]
+    assert request.method == "POST"
+    assert "/BD-GetMeeting?open&0." in request.url
+    assert request.body == b"current_committee_id=A9HCVU32F33A&id=DQ3VPX80F260"
+    assert request.callback == spider.parse
+    assert request.errback == spider._handle_error
+    assert request.cb_kwargs == {"meeting_id": "DQ3VPX80F260"}
 
 
-def test_cutoff_is_set_once_per_run():
-    """A run that starts on Feb 23 in Columbus and is parsed on Feb 24 still
-    expects the Feb 23, 2023 meeting that fetch_all_js was told to read."""
-    spider = ColumBoeSpider()
-    with freeze_time("2026-02-24"):
-        list(spider.start_requests())
-    run_results(spider, {"list": LIST_RESULT, "meetings": {}}, now="2026-02-25")
-    assert spider._failed_requests == 185
-
-
-def test_agenda_link_is_first_agenda_item(item):
-    # The first agenda item, as the original spider linked it
-    assert item["links"][0]["href"] == MEETING_URL.format("DQ3VPZ80F262")
-
-
-def test_meeting_without_agenda_items(spider):
-    response = HtmlResponse(url=AGENDA_URL, body=b"<div></div>", encoding="utf-8")
-    assert spider._parse_agenda_id(response, "ABC") is None
-
-
-def test_failed_agenda_still_parses_meeting():
-    spider = ColumBoeSpider()
-    meeting = {**DQ3_RESULT, "agenda": fetched(" ", url=AGENDA_URL)}
-    items = run_results(
-        spider, {"list": LIST_RESULT, "meetings": {"DQ3VPX80F260": meeting}}
-    )
-    assert len(items) == 1
-    assert items[0]["links"] == []
-    # The blank agenda and the 184 meetings not in the results
-    assert spider._failed_requests == 185
-
-
-def test_failed_meeting_is_skipped():
-    spider = ColumBoeSpider()
-    meeting = {**DQ3_RESULT, "meeting": fetched("", status=0)}
-    items = run_results(
-        spider, {"list": LIST_RESULT, "meetings": {"DQ3VPX80F260": meeting}}
-    )
-    assert items == []
-    assert spider._failed_requests == 185
-
-
-def test_blocked_list_is_counted_and_logged(caplog):
-    """CloudFront's block is a 200 with a blank body."""
-    spider = ColumBoeSpider()
-    with caplog.at_level(logging.WARNING):
-        items = run_results(
-            spider, {"list": fetched(" ", url=LIST_URL), "meetings": {}}
-        )
-    assert items == []
-    assert spider._failed_requests == 1
-    assert "BD-GetMeetingsList returned 200 with 1 bytes" in caplog.text
-
-
-def test_list_that_is_not_json(caplog):
-    spider = ColumBoeSpider()
-    with caplog.at_level(logging.WARNING):
-        items = run_results(
-            spider, {"list": fetched("<html></html>", url=LIST_URL), "meetings": {}}
-        )
-    assert items == []
-    assert "BoardDocs meetings list is not JSON" in caplog.text
+def test_no_agenda_requests(list_requests):
+    assert not any("BD-GetAgenda" in r.url for r in list_requests)
 
 
 def reported_errors(spider):
@@ -378,7 +282,7 @@ def test_failed_request_is_counted_and_logged(caplog):
     the error reported when the spider closes."""
     spider = ColumBoeSpider()
     with caplog.at_level(logging.WARNING):
-        spider._handle_error(Failure(Exception("403 Forbidden")))
+        assert list(spider._handle_error(Failure(Exception("Timeout")))) == []
     assert spider._failed_requests == 1
     assert "BoardDocs request failed" in caplog.text
 
@@ -411,6 +315,12 @@ def test_parsed_meetings_are_counted():
         list(spider.parse(detail_response("jun_25")))
         list(spider.parse(detail_response("no_address")))
     assert spider._meetings_parsed == 2
+
+
+def test_public_page_failure_still_requests_list(spider):
+    requests = list(spider._handle_public_page_error(Failure(Exception("403"))))
+    assert len(requests) == 1
+    assert "BD-GetMeetingsList" in requests[0].url
 
 
 def test_title(item):
@@ -462,7 +372,7 @@ def test_source(item):
 
 def test_links(item):
     assert item["links"] == [
-        {"title": "Agenda", "href": MEETING_URL.format("DQ3VPZ80F262")}
+        {"title": "Meeting details", "href": MEETING_URL.format("DQ3VPX80F260")}
     ]
 
 
@@ -611,8 +521,9 @@ def test_page_url_falls_back_to_meeting_id(spider):
     with freeze_time("2026-11-12"):
         meeting = next(spider.parse(response, meeting_id="ABC"))
     assert meeting["source"] == MEETING_URL.format("ABC")
-    # No agenda id was passed, so there is no agenda link
-    assert meeting["links"] == []
+    assert meeting["links"] == [
+        {"title": "Meeting details", "href": MEETING_URL.format("ABC")}
+    ]
 
 
 def test_no_access_page_is_skipped(spider):
@@ -620,3 +531,136 @@ def test_no_access_page_is_skipped(spider):
         url=DETAIL_URL, body=b"<html><body>No access</body></html>", encoding="utf-8"
     )
     assert list(spider.parse(response, meeting_id="ABC")) == []
+
+
+@pytest.fixture
+def blockable_spider(monkeypatch):
+    """A spider with a mock crawler, and the reactor's callLater replaced so
+    cooldowns are recorded instead of waited for."""
+    from twisted.internet import reactor
+
+    spider = ColumBoeSpider(
+        cooldown_seconds="60", max_cooldown_seconds="600", max_cooldowns="5"
+    )
+    spider.crawler = MagicMock()
+    call_later = MagicMock()
+    call_later.return_value.active.return_value = False
+    monkeypatch.setattr(reactor, "callLater", call_later)
+    return spider, call_later
+
+
+def blocked(request):
+    """The failure Scrapy hands an errback when CloudFront answers 403."""
+    response = HtmlResponse(
+        url=request.url, status=403, body=b"", encoding="utf-8", request=request
+    )
+    failure = Failure(HttpError(response, "Ignoring non-200 response"))
+    failure.request = request
+    return failure
+
+
+def test_403_pauses_and_retries(blockable_spider):
+    spider, call_later = blockable_spider
+    request = next(spider._request_meetings_list(None))
+    retries = list(spider._handle_error(blocked(request)))
+    assert len(retries) == 1
+    assert retries[0].url == request.url
+    assert retries[0].body == request.body
+    assert retries[0].callback == spider._parse_meetings_list
+    assert retries[0].dont_filter
+    spider.crawler.engine.pause.assert_called_once()
+    assert call_later.call_args.args[0] == 60
+    assert spider._failed_requests == 0
+
+
+def test_cooldown_ends_by_resuming(blockable_spider):
+    spider, call_later = blockable_spider
+    list(spider._handle_error(blocked(next(spider._request_meetings_list(None)))))
+    _, end_cooldown, delay = call_later.call_args.args
+    end_cooldown(delay)
+    spider.crawler.engine.unpause.assert_called_once()
+
+
+def test_cooldown_doubles_until_a_success(blockable_spider):
+    spider, call_later = blockable_spider
+    request = next(spider._request_meetings_list(None))
+    for _ in range(3):
+        list(spider._handle_error(blocked(request)))
+    assert [c.args[0] for c in call_later.call_args_list] == [60, 120, 240]
+    spider._on_response_received(
+        HtmlResponse(url=request.url, status=200), request, spider
+    )
+    list(spider._handle_error(blocked(request)))
+    assert call_later.call_args.args[0] == 60
+
+
+def test_cooldown_is_capped(blockable_spider):
+    spider, call_later = blockable_spider
+    spider.max_cooldowns = 8
+    request = next(spider._request_meetings_list(None))
+    for _ in range(6):
+        list(spider._handle_error(blocked(request)))
+    assert [c.args[0] for c in call_later.call_args_list][-2:] == [600, 600]
+
+
+def test_403_during_cooldown_is_retried_without_another_pause(blockable_spider):
+    spider, call_later = blockable_spider
+    request = next(spider._request_meetings_list(None))
+    list(spider._handle_error(blocked(request)))
+    call_later.return_value.active.return_value = True
+    retries = list(spider._handle_error(blocked(request)))
+    assert len(retries) == 1
+    assert call_later.call_count == 1
+    assert spider._blocks_in_a_row == 1
+
+
+def test_spider_stops_after_max_cooldowns(blockable_spider):
+    spider, call_later = blockable_spider
+    request = next(spider._request_meetings_list(None))
+    for _ in range(5):
+        assert len(list(spider._handle_error(blocked(request)))) == 1
+    assert list(spider._handle_error(blocked(request))) == []
+    spider.crawler.engine.close_spider.assert_called_once_with(spider, "blocked")
+    assert spider._failed_requests == 1
+    assert call_later.call_count == 5
+
+
+def test_blocked_public_page_is_retried(blockable_spider):
+    spider, _ = blockable_spider
+    request = next(spider.start_requests())
+    retries = list(spider._handle_public_page_error(blocked(request)))
+    assert [r.url for r in retries] == [spider.source_url]
+
+
+def test_pending_cooldown_is_cancelled_at_close(blockable_spider):
+    spider, call_later = blockable_spider
+    list(spider._handle_error(blocked(next(spider._request_meetings_list(None)))))
+    call_later.return_value.active.return_value = True
+    spider._on_spider_closed(spider, "shutdown")
+    call_later.return_value.cancel.assert_called_once()
+
+
+def test_403_response_pauses_right_away(blockable_spider):
+    spider, _ = blockable_spider
+    request = next(spider._request_meetings_list(None))
+    response = HtmlResponse(url=request.url, status=403, request=request)
+    spider._on_response_received(response, request, spider)
+    spider.crawler.engine.pause.assert_called_once()
+
+
+def test_default_pace_and_cooldown():
+    spider = ColumBoeSpider()
+    assert spider.custom_settings["DOWNLOAD_DELAY"] == 1
+    assert spider.custom_settings["RANDOMIZE_DOWNLOAD_DELAY"] is False
+    assert spider.cooldown_seconds == 330
+    assert spider.max_cooldown_seconds == 600
+    assert spider.max_cooldowns == 3
+
+
+def test_cooldown_settings_from_arguments():
+    spider = ColumBoeSpider(
+        cooldown_seconds="30", max_cooldown_seconds="300", max_cooldowns="3"
+    )
+    assert spider.cooldown_seconds == 30
+    assert spider.max_cooldown_seconds == 300
+    assert spider.max_cooldowns == 3

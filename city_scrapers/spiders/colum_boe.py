@@ -1,3 +1,4 @@
+import random
 import re
 from datetime import datetime, time
 from zoneinfo import ZoneInfo
@@ -8,8 +9,7 @@ from city_scrapers_core.items import Meeting
 from city_scrapers_core.spiders import CityScrapersSpider
 from dateutil.relativedelta import relativedelta
 from scrapy import signals
-from scrapy.http import HtmlResponse
-from scrapy_playwright.page import PageMethod
+from scrapy.spidermiddlewares.httperror import HttpError
 from twisted.python.failure import Failure
 from w3lib.html import remove_tags, replace_entities
 
@@ -26,119 +26,52 @@ class ColumBoeSpider(CityScrapersSpider):
 
     base_url = "https://go.boarddocs.com/oh/columbus/Board.nsf/{endpoint}?open&0.{cache_buster}"  # noqa
     source_url = "https://go.boarddocs.com/oh/columbus/Board.nsf/Public"
-    # Links a meeting or an agenda item by its BoardDocs unique id
+    # Links a meeting by its BoardDocs unique id
     goto_url = (
         "https://go.boarddocs.com/oh/columbus/Board.nsf/goto?open&id={unique}"  # noqa
     )
     boarddocs_committee_id = "A9HCVU32F33A"
-    lookback = relativedelta(years=3)
-    # Milliseconds between BoardDocs calls. DOWNLOAD_DELAY does not apply,
-    # because the calls are made from inside the browser page, not by Scrapy.
-    fetch_delay_ms = 1000
-    # Nothing else limits a call: page.evaluate() and the browser's fetch()
-    # have no deadline, so one stalled response would hang the whole run
-    fetch_timeout_ms = 30000
-    # Stop calling BoardDocs once this many calls in a row have failed
-    # (blocked or down), so a bad run ends instead of failing every remaining
-    # call. Checked before each meeting, so the stop comes after a whole
-    # agenda and meeting pair.
-    max_consecutive_failures = 5
+    lookback = relativedelta(years=1)
 
-    # BoardDocs sits behind CloudFront, which now blocks plain HTTP clients
-    # (Scrapy, Postman) even with a browser User-Agent: it answers 200 with a
-    # blank body and "X-Cache: Error from cloudfront" (Nov 2026). So the
-    # public page is loaded in a real browser with scrapy-playwright, and the
-    # BoardDocs API is called with fetch() from inside that page, the way the
-    # page's own scripts do. The browser must send its own headers: with
-    # Scrapy's headers CloudFront answers 403 even in Firefox, and headless
-    # Chromium gets the blank 200.
-    custom_settings = {
-        "TWISTED_REACTOR": "twisted.internet.asyncioreactor.AsyncioSelectorReactor",
-        # https only: each scheme gets its own handler, and each handler
-        # launches its own browser. BoardDocs is https only.
-        "DOWNLOAD_HANDLERS": {
-            "https": "scrapy_playwright.handler.ScrapyPlaywrightDownloadHandler",
-        },
-        "PLAYWRIGHT_BROWSER_TYPE": "firefox",
-        "PLAYWRIGHT_PROCESS_REQUEST_HEADERS": None,
-        "ROBOTSTXT_OBEY": False,
-        "FEED_EXPORT_ENCODING": "utf-8",
+    # BoardDocs sits behind CloudFront, which now answers bare API calls with
+    # 403. The requests follow City-Bureau/city-scrapers-grand-rapids#47: load
+    # the public page first for a session cookie, then POST the way the page's
+    # own scripts do. CloudFront checks the User-Agent (Dec 2026): Scrapy's
+    # gets a 403, and a Chrome one without the client hint and Sec-Fetch
+    # headers Chrome sends gets a blank 200 ("X-Cache: Error from
+    # cloudfront"). A Firefox User-Agent gets the real responses.
+    boarddocs_headers = {
+        "Content-Type": "application/x-www-form-urlencoded",
+        "User-Agent": "Mozilla/5.0 (X11; Linux x86_64; rv:159.0) Gecko/20100101 Firefox/159.0",  # noqa
+        "X-Requested-With": "XMLHttpRequest",
     }
-
-    # Runs inside the loaded public page as a PageMethod: reads the meetings
-    # list, then the agenda and details of each meeting since the cutoff, one
-    # call at a time. Every call's status and raw text are returned for the
-    # Python side to check and parse (scrapy-playwright's own response body
-    # is the rendered page, which wraps JSON in HTML). The random number in
-    # each URL is the page's own cache-buster. Each call is aborted after
-    # timeoutMs, including reading its body, and returned as a failed result.
-    # After maxFailures failed calls in a row the loop stops and says so in
-    # "stopped".
-    fetch_all_js = """async ({
-        baseUrl, committeeId, cutoff, delayMs, timeoutMs, maxFailures,
-    }) => {
-        const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
-        let failuresInRow = 0;
-        const post = async (endpoint, body) => {
-            const cacheBuster = String(Math.floor(1e14 + Math.random() * 9e14));
-            const url = baseUrl
-                .replace("{endpoint}", endpoint)
-                .replace("{cache_buster}", cacheBuster);
-            const controller = new AbortController();
-            const timer = setTimeout(() => controller.abort(), timeoutMs);
-            let result;
-            try {
-                const r = await fetch(url, {
-                    method: "POST",
-                    body,
-                    headers: {
-                        "Content-Type": "application/x-www-form-urlencoded",
-                        "X-Requested-With": "XMLHttpRequest",
-                    },
-                    signal: controller.signal,
-                });
-                result = {url, status: r.status, text: await r.text()};
-            } catch (e) {
-                result = {url, status: 0, text: "", error: String(e)};
-            } finally {
-                clearTimeout(timer);
-            }
-            const failed = result.status !== 200 || !result.text.trim();
-            failuresInRow = failed ? failuresInRow + 1 : 0;
-            return result;
-        };
-        const list = await post(
-            "BD-GetMeetingsList", "current_committee_id=" + committeeId
-        );
-        const meetings = {};
-        let items;
-        try {
-            items = JSON.parse(list.text);
-        } catch (e) {
-            return {list, meetings};
-        }
-        if (!Array.isArray(items)) {
-            return {list, meetings};
-        }
-        for (const item of items) {
-            // Same entries as _get_clean_meetings keeps
-            if (!item || !item.unique || !/^\\d{8}$/.test(item.numberdate)
-                    || item.numberdate < cutoff) {
-                continue;
-            }
-            if (failuresInRow >= maxFailures) {
-                const stopped = `${failuresInRow} failed calls in a row`;
-                return {list, meetings, stopped};
-            }
-            const body = `current_committee_id=${committeeId}&id=${item.unique}`;
-            await sleep(delayMs);
-            const agenda = await post("BD-GetAgenda", body);
-            await sleep(delayMs);
-            const meeting = await post("BD-GetMeeting", body);
-            meetings[item.unique] = {agenda, meeting};
-        }
-        return {list, meetings};
-    }"""
+    # One request at a time with a delay: a crawl with
+    # AUTOTHROTTLE_TARGET_CONCURRENCY=3 got 403s after about 125 requests.
+    # CONCURRENT_REQUESTS=1 also keeps Scrapy from queueing requests in the
+    # downloader, which would still be sent while the crawl is paused.
+    custom_settings = {
+        "ROBOTSTXT_OBEY": False,
+        "COOKIES_ENABLED": True,
+        "FEED_EXPORT_ENCODING": "utf-8",
+        "CONCURRENT_REQUESTS": 1,
+        "CONCURRENT_REQUESTS_PER_DOMAIN": 1,
+        "DOWNLOAD_DELAY": 1,
+        # Exactly 1 second instead of Scrapy's random 0.5 to 1.5
+        "RANDOMIZE_DOWNLOAD_DELAY": False,
+    }
+    # CloudFront also limits requests per IP: from a GitHub runner, 17 to 30
+    # requests at one per second got 403s after about 30 seconds, and the
+    # block lifted between 3 and 7 minutes after the first 403, consistent
+    # with requests being counted over 5 minutes. On a 403 the spider pauses
+    # the crawl for a cooldown (5.5 minutes: 5 plus a margin for CloudFront's
+    # delay in counting), then retries the blocked request. The cooldown
+    # doubles each time the retry is blocked again, up to 600 seconds, and
+    # starts over after a successful response. After max_cooldowns blocks in
+    # a row the spider stops. All three can be set with -a, e.g. -a
+    # cooldown_seconds=120.
+    cooldown_seconds = 330
+    max_cooldown_seconds = 600
+    max_cooldowns = 3
 
     # The board meets in two district buildings. The source writes their
     # addresses several ways ("270 E. STATE ST.", "270 E. STATE STREET",
@@ -191,50 +124,143 @@ class ColumBoeSpider(CityScrapersSpider):
         re.I,
     )
 
+    def start_requests(self):
+        yield scrapy.Request(
+            self.source_url,
+            headers={
+                **self.boarddocs_headers,
+                "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",  # noqa
+            },
+            callback=self._request_meetings_list,
+            errback=self._handle_public_page_error,
+            dont_filter=True,
+        )
+
+    def _boarddocs_post(self, endpoint, body, callback, cb_kwargs=None, errback=None):
+        """POST to a BoardDocs endpoint the way the public page's scripts do.
+        The random number in the URL is the page's own cache-buster."""
+        return scrapy.Request(
+            self.base_url.format(
+                endpoint=endpoint,
+                cache_buster=random.randint(10**14, 10**15 - 1),
+            ),
+            method="POST",
+            body=body,
+            headers={
+                **self.boarddocs_headers,
+                "Origin": "https://go.boarddocs.com",
+                "Referer": self.source_url,
+            },
+            callback=callback,
+            cb_kwargs=cb_kwargs or {},
+            errback=errback or self._handle_error,
+            dont_filter=True,
+        )
+
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
+        # -a arguments arrive as strings
+        self.cooldown_seconds = float(self.cooldown_seconds)
+        self.max_cooldown_seconds = float(self.max_cooldown_seconds)
+        self.max_cooldowns = int(self.max_cooldowns)
         self._failed_requests = 0
         self._meetings_parsed = 0
-        self._cutoff = None
+        self._blocks_in_a_row = 0
+        self._ok_since_block = 0
+        self._cooldown_call = None
 
     @classmethod
     def from_crawler(cls, crawler, *args, **kwargs):
         spider = super().from_crawler(crawler, *args, **kwargs)
         crawler.signals.connect(spider._on_spider_closed, signal=signals.spider_closed)
+        crawler.signals.connect(
+            spider._on_response_received, signal=signals.response_received
+        )
         return spider
 
-    def start_requests(self):
-        """Load the public page in the browser and run fetch_all_js in it.
-        scrapy-playwright closes the page afterwards."""
-        cutoff = self._get_cutoff()
-        yield scrapy.Request(
-            self.source_url,
-            callback=self._parse_results,
-            errback=self._handle_error,
-            dont_filter=True,
-            meta={
-                "playwright": True,
-                "playwright_page_methods": {
-                    "fetch_all": PageMethod(
-                        "evaluate",
-                        self.fetch_all_js,
-                        {
-                            "baseUrl": self.base_url,
-                            "committeeId": self.boarddocs_committee_id,
-                            "cutoff": cutoff.strftime("%Y%m%d"),
-                            "delayMs": self.fetch_delay_ms,
-                            "timeoutMs": self.fetch_timeout_ms,
-                            "maxFailures": self.max_consecutive_failures,
-                        },
-                    ),
-                },
-            },
+    def _on_response_received(self, response, request, spider):
+        """A 403 pauses the crawl right away: the errback that starts the
+        cooldown runs later, after Scrapy has already sent the next request.
+        A successful response ends a block, so the next cooldown starts from
+        cooldown_seconds again."""
+        if response.status == 403:
+            self.crawler.engine.pause()
+        elif response.status == 200:
+            self._blocks_in_a_row = 0
+            self._ok_since_block += 1
+
+    def _cooldown_retry(self, failure):
+        """On a 403, pause the crawl for a cooldown and return a copy of the
+        blocked request to retry after it. Returns None for other failures,
+        and when the block has lasted max_cooldowns cooldowns, in which case
+        the spider is closed with the reason "blocked"."""
+        if not (failure.check(HttpError) and failure.value.response.status == 403):
+            return None
+        request = failure.request
+        if self._cooldown_call is not None and self._cooldown_call.active():
+            # Already paused: a request sent just before the pause
+            return request.copy()
+        if self._blocks_in_a_row >= self.max_cooldowns:
+            self.logger.error(
+                "BoardDocs still returns 403 after %d cooldowns, stopping",
+                self._blocks_in_a_row,
+            )
+            self.crawler.engine.unpause()
+            self.crawler.engine.close_spider(self, "blocked")
+            return None
+        self._blocks_in_a_row += 1
+        delay = min(
+            self.cooldown_seconds * 2 ** (self._blocks_in_a_row - 1),
+            self.max_cooldown_seconds,
         )
+        self.logger.warning(
+            "BoardDocs returned 403 after %d successful responses; pausing %ds "
+            "(cooldown %d of %d) before retrying %s",
+            self._ok_since_block,
+            delay,
+            self._blocks_in_a_row,
+            self.max_cooldowns,
+            request.url,
+        )
+        self._ok_since_block = 0
+        self.crawler.stats.inc_value("colum_boe/cooldowns", spider=self)
+        self.crawler.stats.inc_value("colum_boe/cooldown_seconds", delay, spider=self)
+        # Imported here so that importing the spider doesn't install a reactor
+        from twisted.internet import reactor
+
+        self.crawler.engine.pause()
+        self._cooldown_call = reactor.callLater(delay, self._end_cooldown, delay)
+        return request.copy()
+
+    def _end_cooldown(self, delay):
+        self.logger.info("Cooldown of %ds over, resuming", delay)
+        self.crawler.engine.unpause()
+
+    def _handle_public_page_error(self, failure):
+        """The public page only provides the session cookie, so a failure
+        there is logged and the meetings list is still requested. If the
+        block also stops the list, that failure is the one reported. A 403 is
+        retried after a cooldown first."""
+        retry = self._cooldown_retry(failure)
+        if retry is not None:
+            yield retry
+            return
+        self.logger.warning(
+            "BoardDocs public page request failed, continuing: %r", failure
+        )
+        yield from self._request_meetings_list(None)
 
     def _handle_error(self, failure):
-        """A failed request (the public page not loading, or fetch_all_js
-        failing) means missing meetings. It is counted and reported once when
-        the spider closes."""
+        """A failed list or meeting request means missing meetings. A 403 is
+        retried after a cooldown; other failures, and a 403 that outlasts the
+        cooldowns, are counted and reported once when the spider closes."""
+        retry = self._cooldown_retry(failure)
+        if retry is not None:
+            yield retry
+            return
+        self._count_failure(failure)
+
+    def _count_failure(self, failure):
         self._failed_requests += 1
         self.logger.warning("BoardDocs request failed: %r", failure.value)
 
@@ -242,6 +268,8 @@ class ColumBoeSpider(CityScrapersSpider):
         """Report one error per run if requests failed or no meetings were
         found, so a blocked run doesn't finish as a quiet success with 0
         meetings. Follows City-Bureau/city-scrapers-colgo#39."""
+        if self._cooldown_call is not None and self._cooldown_call.active():
+            self._cooldown_call.cancel()
         problems = []
         if self._failed_requests:
             problems.append(f"{self._failed_requests} failed request(s)")
@@ -271,88 +299,40 @@ class ColumBoeSpider(CityScrapersSpider):
             spider=self,
         )
 
-    def _to_response(self, endpoint, result):
-        """Turn one call's result from fetch_all_js into an HtmlResponse, or
-        None if it failed or came back blank (CloudFront's block); a failure
-        is counted."""
-        if result["status"] != 200 or not result["text"].strip():
-            self._failed_requests += 1
-            self.logger.warning(
-                "BoardDocs %s returned %s with %d bytes (blocked by CloudFront?)%s",
-                endpoint,
-                result["status"],
-                len(result["text"]),
-                f": {result['error']}" if result.get("error") else "",
-            )
-            return None
-        return HtmlResponse(
-            url=result["url"], body=result["text"].encode("utf-8"), encoding="utf-8"
+    def _request_meetings_list(self, response):
+        yield self._boarddocs_post(
+            "BD-GetMeetingsList",
+            body=f"current_committee_id={self.boarddocs_committee_id}",
+            callback=self._parse_meetings_list,
         )
 
-    def _parse_results(self, response):
-        """Parse what fetch_all_js read: the meetings list, then each meeting
-        with its agenda."""
-        results = response.meta["playwright_page_methods"]["fetch_all"].result
-        listing = self._to_response("BD-GetMeetingsList", results["list"])
-        if listing is None:
-            return
+    def _parse_meetings_list(self, response):
         try:
-            meetings = listing.json()
+            meetings = response.json()
         except ValueError as e:
             # Reported at close as "0 meetings parsed"
             self.logger.warning("BoardDocs meetings list is not JSON: %s", e)
             return
-        if results.get("stopped"):
-            self.logger.warning(
-                "Stopped reading BoardDocs after %s", results["stopped"]
-            )
-        not_read = []
         for item in self._get_clean_meetings(meetings):
-            meeting_id = item["unique"]
-            fetched = results["meetings"].get(meeting_id)
-            if not fetched:
-                not_read.append(meeting_id)
-                continue
-            # A failed agenda call is counted, but the meeting is still
-            # parsed, without an agenda link, so it is not lost
-            agenda = self._to_response("BD-GetAgenda", fetched["agenda"])
-            agenda_id = self._parse_agenda_id(agenda, meeting_id)
-            meeting = self._to_response("BD-GetMeeting", fetched["meeting"])
-            if meeting is None:
-                continue
-            yield from self.parse(meeting, meeting_id=meeting_id, agenda_id=agenda_id)
-        if not_read:
-            # One line for all of them: after a stop this can be most meetings
-            self._failed_requests += len(not_read)
-            self.logger.warning(
-                "%d BoardDocs meetings were not read: %s",
-                len(not_read),
-                ", ".join(not_read),
-            )
+            yield self._request_meeting(item["unique"])
 
-    def _parse_agenda_id(self, agenda, meeting_id):
-        """The agenda link points to the meeting's first agenda item, as in the
-        original spider. A meeting with no agenda items yet gets no link."""
-        if agenda is None:
-            return None
-        agenda_id = agenda.css("li.XXXXXXui-corner-all::attr(unique)").get()
-        if not agenda_id:
-            self.logger.info("No agenda items yet for meeting %s", meeting_id)
-        return agenda_id
+    def _meeting_body(self, meeting_id):
+        return f"current_committee_id={self.boarddocs_committee_id}&id={meeting_id}"
 
-    def _get_cutoff(self):
-        """The earliest meeting date kept, 3 years before the run started. It
-        is set once per run so fetch_all_js and _get_clean_meetings use the
-        same date even when a run crosses midnight."""
-        if self._cutoff is None:
-            self._cutoff = datetime.now(self.tzinfo).date() - self.lookback
-        return self._cutoff
+    def _request_meeting(self, meeting_id):
+        """Each meeting is one BD-GetMeeting request. The BD-GetAgenda request
+        for an agenda link is skipped: BoardDocs blocks a runner after about
+        20 requests, and it doubled the count."""
+        return self._boarddocs_post(
+            "BD-GetMeeting",
+            body=self._meeting_body(meeting_id),
+            callback=self.parse,
+            cb_kwargs={"meeting_id": meeting_id},
+        )
 
     def _get_clean_meetings(self, data):
-        """Keep list entries from the last 3 years and all future ones. These
-        are the meetings fetch_all_js reads, so each is expected in its
-        results."""
-        cutoff = self._get_cutoff()
+        """Keep list entries from the last year and all future ones."""
+        cutoff = datetime.now(self.tzinfo).date() - self.lookback
         clean = []
         for item in data:
             if not item or not item.get("unique"):
@@ -371,7 +351,7 @@ class ColumBoeSpider(CityScrapersSpider):
                 clean.append(item)
         return clean
 
-    def parse(self, response, meeting_id=None, agenda_id=None):
+    def parse(self, response, meeting_id=None):
         """Parse one meeting's BD-GetMeeting HTML into a Meeting."""
         if re.search(r"no access", response.text, re.I):
             # BoardDocs returns a "No access" page for meetings that are not
@@ -397,7 +377,7 @@ class ColumBoeSpider(CityScrapersSpider):
             all_day=False,
             time_notes=self._parse_time_notes(start),
             location=self._parse_location(lines),
-            links=self._parse_links(agenda_id),
+            links=self._parse_links(meeting_page),
             source=meeting_page or self.source_url,
         )
         meeting["status"] = self._get_status(meeting, text=raw_title)
@@ -566,10 +546,11 @@ class ColumBoeSpider(CityScrapersSpider):
                 return location
         return None
 
-    def _parse_links(self, agenda_id):
-        if not agenda_id:
+    def _parse_links(self, meeting_page):
+        """The meeting's BoardDocs page, which has its agenda and files."""
+        if not meeting_page:
             return []
-        return [{"title": "Agenda", "href": self.goto_url.format(unique=agenda_id)}]
+        return [{"title": "Meeting details", "href": meeting_page}]
 
     def _parse_meeting_page(self, response, meeting_id):
         """The meeting's own BoardDocs page, used as its source. The page's
